@@ -6,7 +6,7 @@ import { renderCreatePage, renderDropPage } from "./ui";
 export type AppEnv = Env;
 
 const PAGE_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self' wss: ws:; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' wss: ws:; base-uri 'none'; frame-ancestors 'none'";
 
 export function createApp() {
   const app = new Hono<{ Bindings: AppEnv }>();

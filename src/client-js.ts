@@ -6,6 +6,7 @@
 export const CLIENT_JS = `"use strict";
 (() => {
   const MAX_TEXT_BYTES = 48000;
+  const encoder = new TextEncoder();
 
   function bytesToB64Url(bytes) {
     let bin = "";
@@ -19,6 +20,11 @@ export const CLIENT_JS = `"use strict";
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
+  }
+
+  function formatBytes(byteLen) {
+    if (byteLen < 1024) return byteLen + " B";
+    return (byteLen / 1024).toFixed(1) + " KB";
   }
 
   async function generateKey() {
@@ -35,7 +41,7 @@ export const CLIENT_JS = `"use strict";
     const key = await importKey(b64Key, "encrypt");
     const iv = new Uint8Array(12);
     crypto.getRandomValues(iv);
-    const data = new TextEncoder().encode(text);
+    const data = encoder.encode(text);
     const buf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, data);
     return { ciphertext: bytesToB64Url(new Uint8Array(buf)), iv: bytesToB64Url(iv) };
   }
@@ -68,27 +74,91 @@ export const CLIENT_JS = `"use strict";
     el.hidden = !msg;
   }
 
+  function setPill(el, text, variant) {
+    if (!el) return;
+    el.textContent = "";
+    if (variant === "live" || variant === "burn") {
+      const dot = document.createElement("span");
+      dot.className = "pill-dot";
+      dot.setAttribute("aria-hidden", "true");
+      el.appendChild(dot);
+    }
+    const label = document.createElement("span");
+    label.textContent = text;
+    el.appendChild(label);
+    el.className = "pill" + (variant ? " pill-" + variant : "");
+  }
+
   // ---- CREATE PAGE ----
   const createForm = document.getElementById("create-form");
   if (createForm) {
     const textEl = document.getElementById("drop-text");
-    const ttlEl = document.getElementById("drop-ttl");
-    const burnEl = document.getElementById("drop-burn");
-    const liveEl = document.getElementById("drop-live");
+    const byteCounter = document.getElementById("byte-counter");
+    const modeHint = document.getElementById("mode-hint");
     const submitBtn = document.getElementById("create-btn");
     const statusEl = document.getElementById("create-status");
     const resultBox = document.getElementById("result-box");
     const shareInput = document.getElementById("share-url");
+    const splitPath = document.getElementById("split-path");
+    const splitKey = document.getElementById("split-key");
     const copyBtn = document.getElementById("copy-link-btn");
     const openLink = document.getElementById("open-link");
+    const resetBtn = document.getElementById("reset-drop-btn");
 
-    // Live sync and burn-after-read are mutually exclusive
-    liveEl?.addEventListener("change", () => {
-      if (liveEl.checked && burnEl) {
-        burnEl.checked = false;
-        burnEl.disabled = true;
-      } else if (burnEl) {
-        burnEl.disabled = false;
+    const modeMeta = {
+      timed: {
+        hint: "Readable by anyone with the full link until the timer expires.",
+        cta: "Encrypt & create link",
+      },
+      burn: {
+        hint: "Erased from Cloudflare the moment it is revealed once. Safe against chat preview bots.",
+        cta: "Encrypt one-time link",
+      },
+      live: {
+        hint: "Opens an encrypted WebSocket scratchpad synced live across all devices holding the link.",
+        cta: "Open live scratchpad",
+      },
+    };
+
+    function selectedMode() {
+      const checked = createForm.querySelector('input[name="drop-mode"]:checked');
+      return checked ? checked.value : "timed";
+    }
+
+    function selectedTtl() {
+      const checked = createForm.querySelector('input[name="drop-ttl"]:checked');
+      return Number(checked ? checked.value : 3600);
+    }
+
+    function updateModeUI() {
+      const info = modeMeta[selectedMode()] || modeMeta.timed;
+      if (modeHint) modeHint.textContent = info.hint;
+      if (submitBtn && !submitBtn.disabled) submitBtn.textContent = info.cta;
+    }
+
+    function updateByteCounter() {
+      if (!byteCounter || !textEl) return;
+      const bytes = encoder.encode(textEl.value).length;
+      byteCounter.textContent = formatBytes(bytes) + " / 48 KB";
+      byteCounter.className =
+        "byte-meter mono" +
+        (bytes > MAX_TEXT_BYTES ? " is-over" : bytes > MAX_TEXT_BYTES * 0.85 ? " is-warn" : "");
+      if (bytes <= MAX_TEXT_BYTES && statusEl?.classList.contains("status-error")) {
+        setStatus(statusEl, "", "");
+      }
+    }
+
+    createForm.addEventListener("change", (e) => {
+      if (e.target && e.target.name === "drop-mode") updateModeUI();
+    });
+
+    textEl?.addEventListener("input", updateByteCounter);
+
+    textEl?.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        createForm.requestSubmit();
       }
     });
 
@@ -103,17 +173,36 @@ export const CLIENT_JS = `"use strict";
       }
     });
 
+    resetBtn?.addEventListener("click", () => {
+      if (textEl) {
+        textEl.value = "";
+        textEl.focus();
+      }
+      updateByteCounter();
+      if (resultBox) resultBox.hidden = true;
+      setStatus(statusEl, "", "");
+    });
+
+    updateModeUI();
+    updateByteCounter();
+
     createForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = textEl?.value ?? "";
       if (!text.trim()) {
-        setStatus(statusEl, "Write or paste something first.", "error");
+        setStatus(statusEl, "Paste or write a note before encrypting.", "error");
+        textEl?.focus();
         return;
       }
-      if (new TextEncoder().encode(text).length > MAX_TEXT_BYTES) {
-        setStatus(statusEl, "Note is too large (maximum 48 KB).", "error");
+      if (encoder.encode(text).length > MAX_TEXT_BYTES) {
+        setStatus(statusEl, "Note exceeds the 48 KB limit. Trim the text and try again.", "error");
+        textEl?.focus();
         return;
       }
+
+      const mode = selectedMode();
+      const burnAfterRead = mode === "burn";
+      const liveSync = mode === "live";
 
       submitBtn.disabled = true;
       submitBtn.textContent = "Encrypting...";
@@ -128,9 +217,9 @@ export const CLIENT_JS = `"use strict";
           body: JSON.stringify({
             ciphertext,
             iv,
-            ttlSeconds: Number(ttlEl?.value || 3600),
-            burnAfterRead: Boolean(burnEl?.checked && !liveEl?.checked),
-            liveSync: Boolean(liveEl?.checked),
+            ttlSeconds: selectedTtl(),
+            burnAfterRead,
+            liveSync,
           }),
         });
 
@@ -139,22 +228,29 @@ export const CLIENT_JS = `"use strict";
           throw new Error(data.error || "Could not save encrypted drop.");
         }
 
-        const url = window.location.origin + "/d/" + data.id + "#" + key;
-        if (shareInput) shareInput.value = url;
-        if (openLink) openLink.href = url;
-        if (resultBox) resultBox.hidden = false;
+        const pathPart = "/d/" + data.id;
+        const url = window.location.origin + pathPart + "#" + key;
 
         if (data.liveSync) {
           window.location.href = url;
           return;
         }
 
-        setStatus(statusEl, "Encrypted locally and saved. Share the link below.", "good");
+        if (shareInput) shareInput.value = url;
+        if (openLink) openLink.href = url;
+        if (splitPath) splitPath.textContent = pathPart;
+        if (splitKey) splitKey.textContent = "#" + key.slice(0, 12) + "..." + key.slice(-6);
+        if (resultBox) {
+          resultBox.hidden = false;
+          resultBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+
+        setStatus(statusEl, "Encrypted in your browser and saved. Copy the private link below.", "good");
       } catch (err) {
         setStatus(statusEl, err instanceof Error ? err.message : "Encryption failed.", "error");
       } finally {
         submitBtn.disabled = false;
-        submitBtn.textContent = "Encrypt & create link";
+        updateModeUI();
       }
     });
   }
@@ -172,6 +268,8 @@ export const CLIENT_JS = `"use strict";
     const modePill = document.getElementById("mode-pill");
     const timerPill = document.getElementById("timer-pill");
     const peersPill = document.getElementById("peers-pill");
+    const syncPill = document.getElementById("sync-pill");
+    const viewSizeEl = document.getElementById("view-size");
     const copyNoteBtn = document.getElementById("copy-note-btn");
     const copyUrlBtn = document.getElementById("copy-current-url-btn");
     const deleteBtn = document.getElementById("delete-now-btn");
@@ -181,6 +279,13 @@ export const CLIENT_JS = `"use strict";
     let ws = null;
     let pushTimer = 0;
     let applyingRemote = false;
+    let deleteArmed = false;
+    let deleteArmTimer = 0;
+
+    function updateViewSize(text) {
+      if (!viewSizeEl) return;
+      viewSizeEl.textContent = formatBytes(encoder.encode(text).length);
+    }
 
     function startCountdown(ts) {
       expiresAt = ts;
@@ -213,8 +318,27 @@ export const CLIENT_JS = `"use strict";
       }
     });
 
+    function disarmDelete() {
+      deleteArmed = false;
+      if (deleteArmTimer) clearTimeout(deleteArmTimer);
+      if (deleteBtn) {
+        deleteBtn.textContent = "Delete now";
+        deleteBtn.classList.remove("is-armed");
+      }
+    }
+
     deleteBtn?.addEventListener("click", async () => {
+      if (!deleteArmed) {
+        deleteArmed = true;
+        deleteBtn.textContent = "Confirm delete";
+        deleteBtn.classList.add("is-armed");
+        deleteArmTimer = setTimeout(disarmDelete, 4000);
+        return;
+      }
+
+      if (deleteArmTimer) clearTimeout(deleteArmTimer);
       deleteBtn.disabled = true;
+      deleteBtn.textContent = "Deleting...";
       try {
         await fetch("/api/drops/" + encodeURIComponent(dropId), { method: "DELETE" });
         if (ws) ws.close();
@@ -222,8 +346,9 @@ export const CLIENT_JS = `"use strict";
         if (gateBox) gateBox.hidden = true;
         setStatus(statusEl, "Deleted permanently from Cloudflare.", "good");
       } catch {
-        setStatus(statusEl, "Could not delete drop right now.", "error");
+        setStatus(statusEl, "Could not delete drop right now. Try again.", "error");
         deleteBtn.disabled = false;
+        disarmDelete();
       }
     });
 
@@ -249,15 +374,18 @@ export const CLIENT_JS = `"use strict";
           noteEl.value = plain;
           noteEl.readOnly = !payload.liveSync;
         }
-        if (modePill) {
-          modePill.textContent = payload.burned
-            ? "Burned from server"
-            : payload.liveSync
-              ? "Live encrypted sync"
-              : "Timed encrypted drop";
+        updateViewSize(plain);
+        if (payload.burned) {
+          setPill(modePill, "Burned from server", "burn");
+          if (deleteBtn) deleteBtn.hidden = true;
+          if (copyUrlBtn) copyUrlBtn.hidden = true;
+          if (timerPill) timerPill.hidden = true;
+        } else if (payload.liveSync) {
+          setPill(modePill, "Live encrypted sync", "live");
+        } else {
+          setPill(modePill, "Timed encrypted drop", "");
         }
-        if (payload.burned && deleteBtn) deleteBtn.hidden = true;
-        if (payload.expiresAt) startCountdown(payload.expiresAt);
+        if (payload.expiresAt && !payload.burned) startCountdown(payload.expiresAt);
         setStatus(
           statusEl,
           payload.burned
@@ -266,11 +394,12 @@ export const CLIENT_JS = `"use strict";
           payload.burned ? "good" : ""
         );
       } catch {
-        setStatus(statusEl, "Decryption failed — the secret key in the URL link is missing or invalid.", "error");
+        setStatus(statusEl, "Decryption failed — the secret key after # in the URL is missing or invalid.", "error");
       }
     }
 
     function connectLiveSync() {
+      setStatus(statusEl, "Connecting encrypted live scratchpad...", "");
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = proto + "//" + window.location.host + "/api/drops/" + encodeURIComponent(dropId) + "/ws";
       ws = new WebSocket(wsUrl);
@@ -280,12 +409,16 @@ export const CLIENT_JS = `"use strict";
           const msg = JSON.parse(evt.data);
           if (typeof msg.peers === "number" && peersPill) {
             peersPill.hidden = false;
-            peersPill.textContent = msg.peers + (msg.peers === 1 ? " device connected" : " devices connected");
+            setPill(peersPill, msg.peers + (msg.peers === 1 ? " device" : " devices"), "live");
           }
           if (msg.type === "snapshot" || msg.type === "update") {
             const plain = await decryptText(msg.ciphertext, msg.iv, key);
             if (contentBox) contentBox.hidden = false;
-            if (modePill) modePill.textContent = "Live encrypted sync";
+            setPill(modePill, "Live encrypted sync", "live");
+            if (syncPill) {
+              syncPill.hidden = false;
+              syncPill.textContent = "Synced";
+            }
             if (msg.expiresAt) startCountdown(msg.expiresAt);
             if (noteEl) {
               noteEl.readOnly = false;
@@ -295,9 +428,11 @@ export const CLIENT_JS = `"use strict";
                 applyingRemote = false;
               }
             }
+            updateViewSize(plain);
             setStatus(statusEl, "", "");
           } else if (msg.type === "expired" || msg.type === "deleted") {
             if (noteEl) noteEl.readOnly = true;
+            if (syncPill) syncPill.textContent = "Closed";
             setStatus(
               statusEl,
               msg.type === "expired"
@@ -313,22 +448,30 @@ export const CLIENT_JS = `"use strict";
 
       ws.addEventListener("close", () => {
         if (peersPill && !statusEl?.textContent) {
-          peersPill.textContent = "Disconnected";
+          setPill(peersPill, "Disconnected", "");
         }
       });
 
       noteEl?.addEventListener("input", () => {
+        updateViewSize(noteEl.value);
         if (applyingRemote || !ws || ws.readyState !== WebSocket.OPEN) return;
+        if (syncPill) {
+          syncPill.hidden = false;
+          syncPill.textContent = "Encrypting...";
+        }
         if (pushTimer) clearTimeout(pushTimer);
         pushTimer = setTimeout(async () => {
           const current = noteEl.value;
-          if (new TextEncoder().encode(current).length > MAX_TEXT_BYTES) {
-            setStatus(statusEl, "Note exceeds 48 KB limit.", "error");
+          if (encoder.encode(current).length > MAX_TEXT_BYTES) {
+            setStatus(statusEl, "Note exceeds the 48 KB limit.", "error");
+            if (syncPill) syncPill.textContent = "Over limit";
             return;
           }
           try {
             const { ciphertext, iv } = await encryptText(current, key);
             ws.send(JSON.stringify({ type: "update", ciphertext, iv }));
+            if (syncPill) syncPill.textContent = "Synced";
+            setStatus(statusEl, "", "");
           } catch {
             setStatus(statusEl, "Failed to encrypt update.", "error");
           }
@@ -338,10 +481,11 @@ export const CLIENT_JS = `"use strict";
 
     async function initView() {
       if (!key) {
-        setStatus(statusEl, "Missing decryption key after '#' in the URL. Ask the sender for the full link.", "error");
+        setStatus(statusEl, "Missing decryption key after # in the URL. Ask the sender for the full link.", "error");
         return;
       }
 
+      setStatus(statusEl, "Checking encrypted drop...", "");
       const res = await fetch("/api/drops/" + encodeURIComponent(dropId) + "/meta");
       if (!res.ok) {
         setStatus(statusEl, "Could not check drop status.", "error");
@@ -356,9 +500,11 @@ export const CLIENT_JS = `"use strict";
       if (meta.liveSync) {
         connectLiveSync();
       } else if (meta.burnAfterRead) {
+        setStatus(statusEl, "", "");
         if (gateBox) gateBox.hidden = false;
         revealBtn?.addEventListener("click", () => {
           revealBtn.disabled = true;
+          revealBtn.textContent = "Decrypting...";
           revealAndDecrypt();
         });
       } else {
